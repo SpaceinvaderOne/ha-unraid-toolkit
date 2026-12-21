@@ -1,0 +1,65 @@
+blueprint:
+  name: Unraid server health actions
+  domain: automation
+  source_url: https://github.com/SpaceinvaderOne/ha-unraid-toolkit/blob/main/blueprints/server-health.yaml
+  description: >-
+    Turn on a warning light when a disk goes missing, for example. Choose what to do when all
+    the checks are clear again. This responds to changes while Home Assistant is running.
+  input:
+    problems:
+      name: Checks to watch
+      description: >-
+        Select one or more problem sensors from the same server, such as
+        Disks missing and Disks disabled. On means a fault.
+      selector:
+        entity:
+          multiple: true
+          filter:
+            - domain: binary_sensor
+              device_class: problem
+              integration: unraid
+    alert:
+      name: When a check reports a fault
+      description: Choose an action that’s safe to repeat if another sensor reports a fault.
+      selector:
+        action: {}
+    clear:
+      name: When all selected checks are clear
+      description: >-
+        Runs when the last fault clears and every sensor reports clear. If a reading is
+        missing at that point, check your warning light manually.
+      default: []
+      selector:
+        action: {}
+    checks:
+      name: Only run if
+      description: Conditions apply to both fault and recovery actions.
+      default: []
+      selector:
+        condition: {}
+mode: queued
+max: 10
+triggers:
+  - trigger: state
+    entity_id: !input problems
+    to: 'on'
+    id: fault
+  - trigger: state
+    entity_id: !input problems
+    from: 'on'
+    to: 'off'
+    id: clear
+conditions: !input checks
+actions:
+  - variables:
+      selected: !input problems
+  - choose:
+      - conditions: >-
+          {{ trigger is defined and trigger.id | default('') == 'fault'
+             and is_state(trigger.entity_id, 'on') and not state_attr(trigger.entity_id, 'restored') }}
+        sequence: !input alert
+      - conditions: >-
+          {{ trigger is defined and trigger.id | default('') == 'clear' and selected
+             and not selected | reject('is_state', 'off') | list
+             and not expand(selected) | selectattr('attributes.restored', 'defined') | list }}
+        sequence: !input clear

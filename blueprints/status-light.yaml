@@ -1,0 +1,124 @@
+blueprint:
+  name: Unraid status light
+  description: >-
+    Show your server’s status on a dedicated colour bulb or LED strip. By default, red means a fault,
+    amber a missing reading, blue activity and green that your selected checks are clear.
+    Faults take priority.
+  domain: automation
+  source_url: https://github.com/SpaceinvaderOne/ha-unraid-toolkit/blob/main/blueprints/status-light.yaml
+  input:
+    faults:
+      name: Fault sensors
+      description: >-
+        Choose problem sensors from one server, such as Disks missing and Disks disabled. On
+        means a fault.
+      selector:
+        entity:
+          multiple: true
+          filter:
+            - domain: binary_sensor
+              integration: unraid
+              device_class: problem
+    lamp:
+      name: Status light
+      description: >-
+        Choose a light with adjustable colour and brightness. The automation turns it on.
+      selector:
+        entity:
+          filter:
+            - domain: light
+    activity:
+      name: Activity sensors (optional)
+      description: Choose sensors such as a running parity check or mover. On means busy.
+      default: []
+      selector:
+        entity:
+          multiple: true
+          filter:
+            - domain: binary_sensor
+              integration: unraid
+    appearance:
+      name: Brightness and colours
+      collapsed: true
+      description: Choose four different colours so you can tell the states apart.
+      input:
+        brightness:
+          name: Brightness
+          default: 50
+          selector:
+            number:
+              min: 1
+              max: 100
+              unit_of_measurement: '%'
+        fault_rgb:
+          name: Fault detected
+          default: [255, 0, 0]
+          selector:
+            color_rgb: {}
+        unknown_rgb:
+          name: Missing or unavailable reading
+          default: [255, 120, 0]
+          selector:
+            color_rgb: {}
+        busy_rgb:
+          name: Activity in progress
+          default: [0, 80, 255]
+          selector:
+            color_rgb: {}
+        clear_rgb:
+          name: All selected checks clear
+          default: [0, 255, 0]
+          selector:
+            color_rgb: {}
+
+mode: restart
+triggers:
+  - trigger: state
+    entity_id: !input faults
+    to: null
+    id: sensor
+  - trigger: state
+    entity_id: !input activity
+    to: null
+    id: sensor
+  - trigger: state
+    entity_id: !input lamp
+    id: lamp
+    to: ['on', 'off']
+  - trigger: homeassistant
+    event: start
+  - trigger: event
+    event_type: automation_reloaded
+variables:
+  faults: !input faults
+  activity: !input activity
+  lamp: !input lamp
+  level: !input brightness
+  colours:
+    fault: !input fault_rgb
+    missing: !input unknown_rgb
+    busy: !input busy_rgb
+    clear: !input clear_rgb
+  status: >-
+    {% if faults | select('is_state', 'on') | list %}fault
+    {% elif expand(faults + activity) | selectattr('attributes.restored', 'defined') | selectattr('attributes.restored') | list %}missing
+    {% elif not faults or (faults + activity) | reject('has_value') | list %}missing
+    {% elif activity | select('is_state', 'on') | list %}busy
+    {% elif (faults + activity) | reject('is_state', 'off') | list %}missing
+    {% else %}clear{% endif %}
+  colour: '{{ colours[status] }}'
+conditions:
+  - condition: template
+    value_template: >-
+      {{ (trigger is not defined or trigger.id | default('') != 'lamp' or trigger.from_state is none or trigger.from_state.state in ['unknown', 'unavailable']) and
+         states(lamp) in ['on', 'off'] and
+         (not is_state(lamp, 'on') or
+          state_attr(lamp, 'rgb_color') | default([], true) | list != colour or
+          (state_attr(lamp, 'brightness') | int(0) - (level * 2.55) | round(0)) | abs > 1) }}
+actions:
+  - action: light.turn_on
+    target:
+      entity_id: !input lamp
+    data:
+      brightness_pct: !input brightness
+      rgb_color: '{{ colour }}'

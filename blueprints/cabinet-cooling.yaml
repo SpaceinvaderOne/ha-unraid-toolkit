@@ -1,0 +1,119 @@
+blueprint:
+  name: Unraid cabinet cooling
+  description: >-
+    Run an extra fan when any selected sensor reaches the temperature you set. The fan stays
+    on until all readings have cooled down. Keep the server’s own cooling in place.
+  domain: automation
+  source_url: https://github.com/SpaceinvaderOne/ha-unraid-toolkit/blob/main/blueprints/cabinet-cooling.yaml
+  input:
+    temperatures:
+      name: Temperature sensors
+      description: >-
+        Select sensors that keep reporting when disks spin down. A missing reading switches
+        the fan on. You can mix °C and °F.
+      selector:
+        entity:
+          multiple: true
+          filter:
+            - domain: sensor
+              device_class: temperature
+    cooler:
+      name: Cabinet fan or its smart plug
+      description: >-
+        Choose a fan or a plug that powers only the fan. Never select the server’s power
+        supply. The automation can override a manual switch.
+      selector:
+        entity:
+          filter:
+            - domain: fan
+            - domain: switch
+    start_c:
+      name: Switch on at
+      description: Set this in °C. For example, 35 °C is 95 °F.
+      default: 35
+      selector:
+        number:
+          min: 15
+          max: 90
+          step: 1
+          unit_of_measurement: °C
+          mode: box
+    drop_c:
+      name: Temperature drop before switching off
+      description: If the fan starts at 35 °C, a drop of 5 °C means it can switch off at 30 °C.
+      default: 5
+      selector:
+        number:
+          min: 1
+          max: 15
+          step: 1
+          unit_of_measurement: °C
+          mode: box
+    minimum_minutes:
+      name: Minimum run time
+      description: The fan stays on for at least this long to avoid switching too often.
+      default: 5
+      selector:
+        number:
+          min: 0
+          max: 60
+          step: 1
+          unit_of_measurement: min
+          mode: box
+
+mode: single
+max_exceeded: silent
+triggers:
+  - trigger: state
+    entity_id: !input temperatures
+  - trigger: state
+    entity_id: !input cooler
+    from:
+      - unavailable
+      - unknown
+  - trigger: homeassistant
+    event: start
+  - trigger: time_pattern
+    minutes: /1
+
+actions:
+  - variables:
+      sensors: !input temperatures
+      fan_entity: !input cooler
+      start: !input start_c
+      drop: !input drop_c
+      minimum: !input minimum_minutes
+  - condition: template
+    value_template: >-
+      {{ fan_entity.split('.')[0] in ['fan', 'switch']
+         and fan_entity not in integration_entities('unraid')
+         and (not config_entry_id(fan_entity) or config_entry_attr(config_entry_id(fan_entity), 'domain') != 'unraid')
+         and states(fan_entity) in ['on', 'off'] }}
+  - variables:
+      demand: >-
+        {% set ns = namespace(hot=false, cool=true, valid=sensors | count > 0) %}
+        {% for entity in sensors %}
+          {% set value = states(entity) %}
+          {% set unit = state_attr(entity, 'unit_of_measurement') %}
+          {% if unit not in ['°C', '°F'] or not is_number(value) or state_attr(entity, 'restored') %}
+            {% set ns.valid = false %}
+          {% else %}
+            {% set c = (value | float - 32) * 5 / 9 if unit == '°F' else value | float %}
+            {% set ns.hot = ns.hot or c >= start %}
+            {% set ns.cool = ns.cool and c <= start - drop %}
+          {% endif %}
+        {% endfor %}
+        {{ 'run' if ns.hot or not ns.valid else 'stop' if ns.cool else 'hold' }}
+  - choose:
+      - conditions: "{{ demand == 'run' and is_state(fan_entity, 'off') }}"
+        sequence:
+          - action: homeassistant.turn_on
+            target:
+              entity_id: !input cooler
+      - conditions: >-
+          {{ demand == 'stop' and is_state(fan_entity, 'on') and
+             as_timestamp(now()) - as_timestamp(states[fan_entity].last_changed) >= minimum * 60 }}
+        sequence:
+          - action: homeassistant.turn_off
+            target:
+              entity_id: !input cooler

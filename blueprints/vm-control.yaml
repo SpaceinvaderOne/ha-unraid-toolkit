@@ -1,0 +1,189 @@
+blueprint:
+  name: Unraid VM control
+  description: >-
+    Give your virtual machine a power button. A short press could start your gaming VM and a
+    long press request a normal shutdown. Further presses are ignored while the automation
+    runs. Your Unraid API key needs VMS:UPDATE_ANY.
+  domain: automation
+  source_url: https://github.com/SpaceinvaderOne/ha-unraid-toolkit/blob/main/blueprints/vm-control.yaml
+  homeassistant:
+    min_version: 2024.10.0
+  input:
+    vm:
+      name: Virtual machine
+      description: >-
+        Choose the VM switch. Leave out any VM running Home Assistant or your router.
+        Dashboard locks don’t apply to automations.
+      selector:
+        entity:
+          filter:
+            - integration: unraid
+              domain: switch
+    start_triggers:
+      name: When to start
+      description: Add a trigger such as a short button press.
+      selector:
+        trigger: {}
+    shutdown_triggers:
+      name: When to shut down (optional)
+      description: >-
+        Use a separate trigger that can’t fire at the same time as the start trigger. Leave
+        blank for startup only. Shutdown can interrupt active sessions.
+      default: []
+      selector:
+        trigger: {}
+    startup:
+      name: Starting the VM
+      collapsed: true
+      input:
+        start_conditions:
+          name: Conditions for starting
+          default: []
+          selector:
+            condition: {}
+        before_start:
+          name: Before startup
+          description: For example, switch on your desk light and monitor.
+          default: []
+          selector:
+            action: {}
+        after_start:
+          name: Once Unraid reports the VM running
+          description: >-
+            If you need the guest to respond on the network, add a wait for its Ping sensor.
+          default: []
+          selector:
+            action: {}
+    shutdown:
+      name: Shutting down the VM
+      collapsed: true
+      input:
+        shutdown_conditions:
+          name: Conditions for shutting down
+          default: []
+          selector:
+            condition: {}
+        before_shutdown:
+          name: Before shutdown
+          default: []
+          selector:
+            action: {}
+        after_shutdown:
+          name: Once Unraid reports the VM stopped
+          description: For example, switch off your monitor and desk light.
+          default: []
+          selector:
+            action: {}
+    timeout:
+      name: Waiting for Unraid
+      collapsed: true
+      input:
+        timeout_seconds:
+          name: How long to wait for the VM to start or stop
+          default: 180
+          selector:
+            number:
+              min: 10
+              max: 900
+              step: 1
+              unit_of_measurement: s
+              mode: box
+        on_timeout:
+          name: If Unraid doesn't confirm the change in time
+          description: Leave equipment powered on and check the VM in Unraid before trying again.
+          default: []
+          selector:
+            action: {}
+
+mode: single
+max_exceeded: silent
+triggers:
+  - triggers: !input start_triggers
+  - triggers: !input shutdown_triggers
+
+actions:
+  - variables:
+      vm_entity: !input vm
+      starts: !input start_triggers
+      stops: !input shutdown_triggers
+      position: >-
+        {{ trigger.idx | int(-1) if trigger is defined and trigger.idx is defined
+           and trigger.platform is defined and trigger.platform is not none
+           and trigger.idx | string | regex_match('^[0-9]+$') else -1 }}
+  # The trigger index follows list order, even when the user assigns trigger IDs.
+  - condition: template
+    value_template: >-
+      {% set match = namespace(duplicate=false) %}
+      {% for first in starts %}
+        {% for second in stops %}
+          {% set metadata = ['alias', 'id', 'variables', 'enabled'] %}
+          {% if (first.items() | rejectattr(0, 'in', metadata) | sort | list)
+                == (second.items() | rejectattr(0, 'in', metadata) | sort | list) %}
+            {% set match.duplicate = true %}
+          {% endif %}
+        {% endfor %}
+      {% endfor %}
+      {{ position >= 0 and starts | count > 0 and position < (starts | count + stops | count)
+         and not match.duplicate
+         and vm_entity.startswith('switch.') and vm_entity in integration_entities('unraid')
+         and not ((vm_entity ~ ' ' ~ state_attr(vm_entity, 'friendly_name') ~ ' ' ~ state_attr(vm_entity, 'vm_name'))
+           | lower | regex_replace('[^a-z0-9]', '') | regex_search('homeassistant|hassio|haos|opnsense|pfsense')) }}
+  - variables:
+      starting: '{{ position < starts | count }}'
+      expected_switch: "{{ 'off' if starting else 'on' }}"
+      initial_name: "{{ state_attr(vm_entity, 'friendly_name') }}"
+  - condition: template
+    value_template: &eligible >-
+      {{ is_state(vm_entity, expected_switch) and not state_attr(vm_entity, 'restored')
+         and state_attr(vm_entity, 'friendly_name') == initial_name
+         and (state_attr(vm_entity, 'state') | lower | regex_replace('[ _-]', ''))
+         in (['shutoff', 'stopped'] if starting else ['running']) }}
+  - condition: or
+    conditions:
+      - condition: and
+        conditions:
+          - condition: template
+            value_template: '{{ starting }}'
+          - condition: and
+            conditions: !input start_conditions
+      - condition: and
+        conditions:
+          - condition: template
+            value_template: '{{ not starting }}'
+          - condition: and
+            conditions: !input shutdown_conditions
+  - if: '{{ starting }}'
+    then: !input before_start
+    else: !input before_shutdown
+  - condition: template
+    value_template: *eligible
+  - if: '{{ starting }}'
+    then:
+      - action: switch.turn_on
+        target:
+          entity_id: !input vm
+        continue_on_error: true
+    else:
+      - action: switch.turn_off
+        target:
+          entity_id: !input vm
+        continue_on_error: true
+  - wait_template: &complete >-
+      {{ is_state(vm_entity, 'on' if starting else 'off') and not state_attr(vm_entity, 'restored')
+         and state_attr(vm_entity, 'friendly_name') == initial_name
+         and (state_attr(vm_entity, 'state') | lower | regex_replace('[ _-]', ''))
+         in (['running'] if starting else ['shutoff', 'stopped']) }}
+    timeout:
+      seconds: !input timeout_seconds
+    continue_on_timeout: true
+  - choose:
+      - conditions:
+          - condition: template
+            value_template: '{{ wait.completed }}'
+          - condition: template
+            value_template: *complete
+        sequence:
+          - if: '{{ starting }}'
+            then: !input after_start
+            else: !input after_shutdown
+    default: !input on_timeout

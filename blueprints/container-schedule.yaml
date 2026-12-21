@@ -1,0 +1,122 @@
+blueprint:
+  name: Unraid container schedule
+  description: >-
+    Choose when a container starts and stops. For overnight runs, select the day it starts.
+    Friday from 22:00 to 06:00 ends on Saturday morning. Your Unraid API key needs
+    DOCKER:UPDATE_ANY.
+  domain: automation
+  source_url: https://github.com/SpaceinvaderOne/ha-unraid-toolkit/blob/main/blueprints/container-schedule.yaml
+  homeassistant:
+    min_version: 2026.5.0
+  input:
+    container:
+      name: Container switch
+      description: >-
+        Choose Container followed by the app name, not Autostart. The automation checks the
+        original English names and entity IDs. Leave out Home Assistant and anything you rely
+        on for access.
+      selector:
+        entity:
+          filter:
+            - integration: unraid
+              domain: switch
+    days:
+      name: Start days
+      default: [mon, tue, wed, thu, fri, sat, sun]
+      selector:
+        select:
+          multiple: true
+          mode: list
+          options:
+            - {label: Monday, value: mon}
+            - {label: Tuesday, value: tue}
+            - {label: Wednesday, value: wed}
+            - {label: Thursday, value: thu}
+            - {label: Friday, value: fri}
+            - {label: Saturday, value: sat}
+            - {label: Sunday, value: sun}
+    start_time:
+      name: Start time
+      default: '08:00:00'
+      selector:
+        time: {}
+    stop_time:
+      name: Stop time
+      description: Choose a different time from the start. This also stops a container you started yourself.
+      default: '23:00:00'
+      selector:
+        time: {}
+    extra_conditions:
+      name: Additional conditions
+      description: >-
+        Home Assistant checks these at both times. A failed condition or a missed time skips
+        that action only.
+      default: []
+      selector:
+        condition: {}
+mode: single
+triggers:
+  - trigger: time
+    at: !input start_time
+    id: start
+  - trigger: time
+    at: !input stop_time
+    id: stop
+variables:
+  target_switch: !input container
+  days: !input days
+  weekdays: [mon, tue, wed, thu, fri, sat, sun]
+  starts: !input start_time
+  stops: !input stop_time
+actions:
+  - alias: Check the scheduled day
+    condition: template
+    value_template: >-
+      {% if trigger is defined and trigger.platform == 'time' and trigger.id in ['start', 'stop'] %}
+        {% set start_clock = (starts ~ ':00')[:8] %}
+        {% set stop_clock = (stops ~ ':00')[:8] %}
+        {% set overnight = trigger.id == 'stop' and stop_clock < start_clock %}
+        {% set day = (trigger.now.weekday() - (1 if overnight else 0)) % 7 %}
+        {{ start_clock != stop_clock and weekdays[day] in days }}
+      {% else %}
+        {{ false }}
+      {% endif %}
+  - alias: Check your additional conditions
+    condition: and
+    conditions: !input extra_conditions
+  - alias: Check the Unraid container and exclude Home Assistant
+    condition: template
+    value_template: >-
+      {% set entry = config_entry_id(target_switch) %}
+      {% set label = entity_name(target_switch) or '' %}
+      {% set app = label[10:] %}
+      {% set suffix = '_container_' ~ (app | slugify) %}
+      {% set image = state_attr(target_switch, 'image') or '' %}
+      {% set identifier = (target_switch ~ app ~ image) | lower | regex_replace('[^a-z0-9]', '') %}
+      {{ entry and config_entry_attr(entry, 'domain') == 'unraid'
+         and device_id(target_switch) and target_switch.startswith('switch.')
+         and label.startswith('Container ') and app | length > 0
+         and not state_attr(target_switch, 'restored') and target_switch.endswith(suffix)
+         and (state_attr(target_switch, 'container_name') or app) == app
+         and image and not identifier | regex_search('homeassistant|haos|hassio') }}
+  - choose:
+      - alias: Start a stopped container
+        conditions:
+          - condition: template
+            value_template: >-
+              {{ trigger.id == 'start' and is_state(target_switch, 'off')
+                 and state_attr(target_switch, 'status') | lower in ['exited', 'stopped', 'created'] }}
+        sequence:
+          - action: switch.turn_on
+            target:
+              entity_id: !input container
+      - alias: Stop a running container
+        conditions:
+          - condition: template
+            value_template: >-
+              {{ trigger.id == 'stop' and is_state(target_switch, 'on')
+                 and state_attr(target_switch, 'status') | lower == 'running' }}
+        sequence:
+          - action: switch.turn_off
+            target:
+              entity_id: !input container

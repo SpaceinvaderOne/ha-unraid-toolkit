@@ -1,0 +1,15 @@
+alias: Desk light test
+description: Create a message in Home Assistant when the desk light switches on.
+triggers:
+  - trigger: state
+    entity_id: light.desk
+    from: 'off'
+    to: 'on'
+conditions: []
+actions:
+  - action: persistent_notification.create
+    data:
+      title: Desk light test
+      message: The desk is ready.
+      notification_id: desk_light_test
+mode: single

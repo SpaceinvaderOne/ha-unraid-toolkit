@@ -1,0 +1,137 @@
+blueprint:
+  name: Unraid container watchdog
+  domain: automation
+  source_url: https://github.com/SpaceinvaderOne/ha-unraid-toolkit/blob/main/blueprints/container-watchdog.yaml
+  description: >-
+    Choose what happens if a running container stops and stays off. Restarting Home Assistant
+    or reloading automations cancels the wait.
+  input:
+    container:
+      name: Container
+      description: Choose the Unraid container switch, not Autostart or a VM.
+      selector:
+        entity:
+          filter:
+            - integration: unraid
+              domain: switch
+    minutes:
+      name: How long it must stay stopped
+      default: 5
+      selector:
+        number:
+          min: 1
+          max: 120
+          unit_of_measurement: min
+          mode: box
+    stopped:
+      name: When the container stays stopped
+      description: >-
+        Keep the Home Assistant notification or replace it with your own action, such as
+        switching on a warning light.
+      default:
+        - action: persistent_notification.create
+          data:
+            title: Unraid container stopped
+            message: "{{ state_attr(selected, 'friendly_name') or selected }} is still stopped."
+            notification_id: "{{ 'watchdog_' ~ selected.split('.')[1] }}"
+      selector:
+        action: {}
+    recovery:
+      name: Automatic recovery and conditions
+      collapsed: true
+      input:
+        attempt:
+          name: Try to start the container once
+          description: >-
+            A manual stop looks like a crash. Leave recovery off for containers you stop on
+            purpose. To use it, choose Array state below. Your Unraid API key needs
+            DOCKER:UPDATE_ANY.
+          default: false
+          selector:
+            boolean: {}
+        array:
+          name: Array state for automatic recovery
+          description: >-
+            Choose Array state from the same server. The array must be started for recovery to
+            run.
+          default: ''
+          selector:
+            entity:
+              filter:
+                - integration: unraid
+                  domain: sensor
+        checks:
+          name: Only run if
+          description: For example, require a maintenance toggle to be off. These conditions apply to all actions.
+          default: []
+          selector:
+            condition: {}
+        recovered:
+          name: After a successful start
+          default: []
+          selector:
+            action: {}
+        failed:
+          name: If a start isn’t confirmed within two minutes
+          default: []
+          selector:
+            action: {}
+        cooldown:
+          name: Wait after a recovery attempt
+          description: During this wait, further stops won’t trigger any actions.
+          default: 60
+          selector:
+            number:
+              min: 15
+              max: 1440
+              mode: box
+              unit_of_measurement: min
+mode: single
+max_exceeded: silent
+triggers:
+  - trigger: state
+    entity_id: !input container
+    from: 'on'
+    to: 'off'
+    for:
+      minutes: !input minutes
+conditions: !input checks
+actions:
+  - variables:
+      selected: !input container
+      array: !input array
+      attempt: !input attempt
+  - condition: template
+    value_template: >-
+      {{ trigger is defined and trigger.platform | default('') == 'state'
+         and trigger.from_state is not none and trigger.from_state.state == 'on'
+         and trigger.from_state.attributes.get('status', '') | lower == 'running'
+         and trigger.to_state is not none and trigger.to_state.entity_id == selected
+         and is_state(selected, 'off') and state_attr(selected, 'image')
+         and not state_attr(selected, 'restored') and selected in integration_entities('unraid')
+         and state_attr(selected, 'status') | string | lower in ['exited', 'stopped'] }}
+  - sequence: !input stopped
+  - condition: template
+    value_template: >-
+      {% set identity = (selected ~ state_attr(selected, 'friendly_name') ~ state_attr(selected,'image')) | lower | regex_replace('[^a-z0-9]', '') %}
+      {{ attempt and array and array in integration_entities('unraid')
+         and device_id(array) is not none and device_id(array) == device_id(selected)
+         and is_state(array,'started') and not state_attr(array,'restored')
+         and 'homeassistant' not in identity and 'haos' not in identity and 'hassio' not in identity
+         and is_state(selected,'off') and not state_attr(selected,'restored')
+         and state_attr(selected, 'status') | string | lower in ['exited', 'stopped'] }}
+  - condition: and
+    conditions: !input checks
+  - action: switch.turn_on
+    target:
+      entity_id: !input container
+    continue_on_error: true
+  - wait_template: >-
+      {{ is_state(selected,'on') and not state_attr(selected, 'restored') and state_attr(selected,'status') | string | lower == 'running' }}
+    timeout: '00:02:00'
+    continue_on_timeout: true
+  - if: '{{ wait.completed }}'
+    then: !input recovered
+    else: !input failed
+  - delay:
+      minutes: !input cooldown

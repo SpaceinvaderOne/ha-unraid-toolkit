@@ -1,0 +1,110 @@
+blueprint:
+  name: Unraid scheduled container restart
+  description: >-
+    Restart a running container daily or on selected days. If Home Assistant misses the time,
+    it skips that restart. Your Unraid API key needs DOCKER:UPDATE_ANY.
+  domain: automation
+  source_url: https://github.com/SpaceinvaderOne/ha-unraid-toolkit/blob/main/blueprints/container-restart.yaml
+  homeassistant:
+    min_version: 2026.5.0
+  input:
+    container:
+      name: Container switch
+      description: >-
+        Choose Container followed by the app name, not Autostart. The automation checks the
+        original English names and entity IDs. Leave out Home Assistant and anything you rely
+        on for access.
+      selector:
+        entity:
+          filter:
+            - integration: unraid
+              domain: switch
+    restart_button:
+      name: Restart button
+      description: >-
+        Choose Restart container for the same app on the same server.
+        If it’s missing, open Settings > Devices & services > Unraid,
+        select the server’s entity count and enable the restart button.
+      selector:
+        entity:
+          filter:
+            - integration: unraid
+              domain: button
+    days:
+      name: Restart days
+      default: [mon, tue, wed, thu, fri, sat, sun]
+      selector:
+        select:
+          multiple: true
+          mode: list
+          options:
+            - {label: Monday, value: mon}
+            - {label: Tuesday, value: tue}
+            - {label: Wednesday, value: wed}
+            - {label: Thursday, value: thu}
+            - {label: Friday, value: fri}
+            - {label: Saturday, value: sat}
+            - {label: Sunday, value: sun}
+    restart_time:
+      name: Restart time
+      default: '04:00:00'
+      selector:
+        time: {}
+    extra_conditions:
+      name: Additional conditions
+      description: >-
+        For example, check that nobody’s streaming a film. If a condition fails, the restart
+        is skipped.
+      default: []
+      selector:
+        condition: {}
+mode: single
+triggers:
+  - trigger: time
+    at: !input restart_time
+    id: restart
+variables:
+  target_switch: !input container
+  days: !input days
+  weekdays: [mon, tue, wed, thu, fri, sat, sun]
+  restart: !input restart_button
+actions:
+  - alias: Check the scheduled day
+    condition: template
+    value_template: >-
+      {{ trigger is defined and trigger.platform == 'time' and trigger.id == 'restart'
+         and weekdays[trigger.now.weekday()] in days }}
+  - alias: Check your additional conditions
+    condition: and
+    conditions: !input extra_conditions
+  - alias: Check the Unraid container and exclude Home Assistant
+    condition: template
+    value_template: >-
+      {% set entry = config_entry_id(target_switch) %}
+      {% set label = entity_name(target_switch) or '' %}
+      {% set app = label[10:] %}
+      {% set suffix = '_container_' ~ (app | slugify) %}
+      {% set image = state_attr(target_switch, 'image') or '' %}
+      {% set identifier = (target_switch ~ app ~ image) | lower | regex_replace('[^a-z0-9]', '') %}
+      {{ entry and config_entry_attr(entry, 'domain') == 'unraid'
+         and device_id(target_switch) and target_switch.startswith('switch.')
+         and label.startswith('Container ') and app | length > 0
+         and not state_attr(target_switch, 'restored') and target_switch.endswith(suffix)
+         and (state_attr(target_switch, 'container_name') or app) == app
+         and image and not identifier | regex_search('homeassistant|haos|hassio') }}
+  - alias: Check the restart button belongs to this running container
+    condition: template
+    value_template: >-
+      {% set expected = 'Restart container ' ~ entity_name(target_switch)[10:] %}
+      {% set suffix = '_container_' ~ (entity_name(target_switch)[10:] | slugify) %}
+      {% set button_id = 'button.' ~ target_switch[7:-(suffix | length)] ~ '_restart' ~ suffix %}
+      {{ restart == button_id and not is_state(restart, 'unavailable')
+         and states[restart] is not none and not state_attr(restart, 'restored')
+         and config_entry_id(restart) == config_entry_id(target_switch)
+         and device_id(restart) == device_id(target_switch)
+         and entity_name(restart) == expected
+         and is_state(target_switch, 'on')
+         and state_attr(target_switch, 'status') | lower == 'running' }}
+  - action: button.press
+    target:
+      entity_id: !input restart_button

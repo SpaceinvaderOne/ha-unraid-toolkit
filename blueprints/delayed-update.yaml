@@ -1,0 +1,147 @@
+blueprint:
+  name: Unraid Docker update review
+  domain: automation
+  source_url: https://github.com/SpaceinvaderOne/ha-unraid-toolkit/blob/main/blueprints/delayed-update.yaml
+  description: >-
+    Review a container update after a delay. The timer starts when this automation first sees
+    the update. A change in the reported version restarts the wait. Unraid may report only
+    Update available, so check the current image before installing it yourself.
+  input:
+    container_update:
+      name: Container update
+      description: >-
+        Choose one container’s update entity. Home Assistant checks it every 15 minutes and
+        when the reading changes.
+      selector:
+        entity:
+          filter:
+            - integration: unraid
+              domain: update
+    timer_record:
+      name: Text helper
+      description: >-
+        Create a separate blank helper for each automation under Settings > Devices & services
+        > Helpers > Create helper > Text. Name it Jellyfin update timer, for example. Leave
+        the defaults so the date survives a restart.
+      selector:
+        entity:
+          filter:
+            - domain: input_text
+    wait_days:
+      name: Wait before review
+      default: 7
+      selector:
+        number:
+          min: 1
+          max: 90
+          step: 1
+          unit_of_measurement: days
+          mode: box
+    review_actions:
+      name: Additional actions when the update is ready for review
+      description: >-
+        These run automatically when the wait ends. For example, send a phone message using {{
+        review_message }} and {{ review_url }}.
+      default: []
+      selector:
+        action: {}
+triggers:
+  - trigger: state
+    entity_id: !input container_update
+    id: changed
+  - trigger: time_pattern
+    minutes: '/15'
+  - trigger: homeassistant
+    event: start
+mode: queued
+max: 10
+actions:
+  - variables:
+      update_id: !input container_update
+      record_id: !input timer_record
+      days: !input wait_days
+      record: "{{ states(record_id) }}"
+      notification_key: "{{ 'unraid_review_' ~ record_id.split('.')[1] }}"
+  - condition: template
+    value_template: "{{ has_value(record_id) }}"
+  - if:
+      - condition: template
+        value_template: >-
+          {{ (record != '' and not (record | string is match('^ur:[0-9a-f]{24}:(sent|[0-9]+)$')))
+             or state_attr(record_id, 'max') | int(100) < 40 or state_attr(record_id, 'min') | int(0) > 0 }}
+    then:
+      - action: persistent_notification.create
+        data:
+          notification_id: "{{ notification_key }}"
+          title: Choose a blank Text helper
+          message: >-
+            Select a separate blank Text helper with the default settings for
+            {{ state_attr(update_id, 'friendly_name') or update_id }}. The timer can't use {{ record_id }}.
+      - stop: Check the Text helper
+  - if:
+      - condition: template
+        value_template: >-
+          {{ is_state(update_id, 'off') or
+             (trigger is defined and trigger.id | default('') == 'changed' and
+              trigger.to_state != none and trigger.to_state.state == 'off') }}
+    then:
+      - if:
+          - condition: template
+            value_template: "{{ record | string is match('^ur:[0-9a-f]{24}:') }}"
+        then:
+          - action: input_text.set_value
+            target:
+              entity_id: !input timer_record
+            data:
+              value: ''
+          - action: persistent_notification.dismiss
+            data:
+              notification_id: "{{ notification_key }}"
+      - stop: No pending update
+  - condition: template
+    value_template: >-
+      {{ is_state(update_id, 'on') and not state_attr(update_id, 'restored')
+         and not state_attr(update_id, 'in_progress') and
+         state_attr(update_id, 'latest_version') not in [none, '', 'unknown', 'unavailable'] }}
+  - variables:
+      identity: >-
+        {{ sha256([update_id, state_attr(update_id, 'installed_version'),
+           state_attr(update_id, 'latest_version')] | to_json)[:24] }}
+      prefix: "{{ 'ur:' ~ identity ~ ':' }}"
+      first_seen: "{{ (record | string)[28:] | int(0) }}"
+      current_time: "{{ as_timestamp(now()) | int }}"
+  - condition: template
+    value_template: "{{ record != prefix ~ 'sent' }}"
+  - if:
+      - condition: template
+        value_template: >-
+          {{ not (record | string).startswith(prefix) or first_seen <= 0 or first_seen > current_time }}
+    then:
+      - action: input_text.set_value
+        target:
+          entity_id: !input timer_record
+        data:
+          value: "{{ prefix ~ current_time }}"
+      - action: persistent_notification.dismiss
+        data:
+          notification_id: "{{ notification_key }}"
+      - stop: Waiting for the review date
+  - condition: template
+    value_template: "{{ current_time - first_seen >= days * 86400 }}"
+  - variables:
+      review_url: "{{ '/config/updates?more-info-entity-id=' ~ update_id }}"
+      review_message: >-
+        {{ state_attr(update_id, 'friendly_name') or update_id }} has reported an update
+        since {{ first_seen | timestamp_custom('%d %b %Y, %H:%M') }}.
+        The image may have changed since then. Check the release before installing it.
+  - action: persistent_notification.create
+    data:
+      notification_id: "{{ notification_key }}"
+      title: Review your Unraid container update
+      message: "{{ review_message }} [Review update]({{ review_url }})"
+  - action: input_text.set_value
+    target:
+      entity_id: !input timer_record
+    data:
+      value: "{{ prefix ~ 'sent' }}"
+  - sequence: !input review_actions

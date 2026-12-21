@@ -1,0 +1,121 @@
+blueprint:
+  name: Unraid wake on demand
+  description: >-
+    Wake your server when you switch on the TV. Home Assistant needs to run on a different
+    machine. Enable Wake on LAN on your server and add Wake on LAN and Ping under Settings >
+    Devices & services.
+  domain: automation
+  source_url: https://github.com/SpaceinvaderOne/ha-unraid-toolkit/blob/main/blueprints/wake-on-demand.yaml
+  input:
+    wake_triggers:
+      name: When to wake the server
+      description: For example, choose a state trigger for your TV changing from off to on.
+      selector:
+        trigger: {}
+    wake_button:
+      name: Wake on LAN button
+      description: Choose the button configured with the MAC address of your server's wired network adapter.
+      selector:
+        entity:
+          filter:
+            - domain: button
+              integration: wake_on_lan
+    ping_sensor:
+      name: Ping sensor
+      description: >-
+        Choose Ping for the same server. Check it responds while the server’s awake. If it’s
+        already replying, the automation skips the wake request.
+      selector:
+        entity:
+          filter:
+            - domain: binary_sensor
+              integration: ping
+    readiness:
+      name: Readiness and timing
+      collapsed: true
+      input:
+        array_sensor:
+          name: Wait for the array to start
+          description: >-
+            Select this server's Array state sensor if your next action needs the array.
+            Leave it blank to wait for Ping only. Ping can respond before your apps are ready.
+          default: ''
+          selector:
+            entity:
+              filter:
+                - domain: sensor
+                  integration: unraid
+        timeout_seconds:
+          name: How long to wait
+          description: Allow enough time for the server to boot and for both checks to update.
+          default: 300
+          selector:
+            number:
+              min: 1
+              max: 1800
+              step: 1
+              mode: box
+              unit_of_measurement: s
+        extra_conditions:
+          name: Only run when
+          description: For example, only wake the server when somebody's at home.
+          default: []
+          selector:
+            condition: {}
+    ready_actions:
+      name: When the server is ready
+      description: >-
+        For example, turn on the amplifier. These actions also run if the server’s already
+        awake. Leave blank to just wake the server.
+      default: []
+      selector:
+        action: {}
+    failure_actions:
+      name: If the server isn't ready
+      description: >-
+        For example, turn a lamp amber if a required reading is missing or the checks time
+        out.
+      default: []
+      selector:
+        action: {}
+
+mode: single
+max_exceeded: silent
+triggers: !input wake_triggers
+conditions: !input extra_conditions
+actions:
+  - variables:
+      wake_button: !input wake_button
+      ping_sensor: !input ping_sensor
+      array_sensor: !input array_sensor
+  - if:
+      - condition: template
+        value_template: >-
+          {{ is_state(ping_sensor, 'off') and not state_attr(ping_sensor, 'restored')
+             and states[wake_button] is not none and not state_attr(wake_button, 'restored')
+             and not is_state(wake_button, 'unavailable') }}
+    then:
+      - action: button.press
+        target:
+          entity_id: !input wake_button
+        continue_on_error: true
+    else:
+      - if:
+          - condition: template
+            value_template: "{{ not is_state(ping_sensor, 'on') or state_attr(ping_sensor, 'restored') }}"
+        then:
+          - sequence: !input failure_actions
+          - stop: Check the Ping sensor and Wake on LAN button in Home Assistant.
+  - wait_template: >-
+      {{ is_state(ping_sensor, 'on') and not state_attr(ping_sensor, 'restored')
+         and (not array_sensor or (is_state(array_sensor, 'started') and not state_attr(array_sensor, 'restored'))) }}
+    timeout:
+      seconds: !input timeout_seconds
+    continue_on_timeout: true
+  - if:
+      - condition: template
+        value_template: >-
+          {{ wait.completed and is_state(ping_sensor, 'on') and not state_attr(ping_sensor, 'restored')
+             and (not array_sensor or (is_state(array_sensor, 'started') and not state_attr(array_sensor, 'restored'))) }}
+    then: !input ready_actions
+    else: !input failure_actions

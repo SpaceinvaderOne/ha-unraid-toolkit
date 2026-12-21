@@ -1,0 +1,128 @@
+blueprint:
+  name: Unraid Docker control
+  description: >-
+    Start or stop containers when something happens at home. To start and stop them with
+    different triggers, create two automations. Your Unraid API key needs DOCKER:UPDATE_ANY.
+  domain: automation
+  source_url: https://github.com/SpaceinvaderOne/ha-unraid-toolkit/blob/main/blueprints/docker-control.yaml
+  input:
+    triggers:
+      name: When to run
+      description: For example, start your media container when you switch on the TV.
+      selector:
+        trigger: {}
+    containers:
+      name: Containers
+      description: >-
+        Choose the container switches, not Autostart. Leave out Home Assistant and anything
+        you rely on for access.
+      selector:
+        entity:
+          multiple: true
+          filter:
+            - integration: unraid
+              domain: switch
+    operation:
+      name: What to do
+      description: Stopping a container can interrupt anyone using it.
+      selector:
+        select:
+          options:
+            - label: Start
+              value: start
+            - label: Stop
+              value: stop
+          mode: dropdown
+    options:
+      name: Conditions and follow up actions
+      collapsed: true
+      input:
+        conditions:
+          name: Only run if
+          description: For example, only stop the media server if nobody’s watching.
+          default: []
+          selector:
+            condition: {}
+        timeout:
+          name: How long to wait for confirmation
+          default: 120
+          selector:
+            number:
+              min: 10
+              max: 600
+              step: 5
+              unit_of_measurement: s
+              mode: box
+        success:
+          name: After the containers change state
+          description: >-
+            Runs once when all selected containers reach the requested state. If they’re
+            already in that state, nothing runs. An app may still be loading when its
+            container starts.
+          default: []
+          selector:
+            action: {}
+        failure:
+          name: If a switch can’t be used or a change isn’t confirmed
+          description: >-
+            Check the switches in Unraid before trying again. Some containers
+            may have changed state even if others haven’t.
+          default: []
+          selector:
+            action: {}
+
+mode: single
+triggers: !input triggers
+conditions: !input conditions
+actions:
+  - variables:
+      selected: !input containers
+      operation: !input operation
+      requested: "{{ 'on' if operation == 'start' else 'off' }}"
+      targets: >-
+        {% set ns = namespace(valid=true, change=[]) %}
+        {% for id in selected | unique %}
+          {% set entry = config_entry_id(id) %}
+          {% set status = state_attr(id, 'status') | string | lower %}
+          {% set image = state_attr(id, 'image') | default('', true) | lower %}
+          {% set identity = (id ~ (state_attr(id, 'friendly_name') or '') ~ image)
+             | lower | regex_replace('[^a-z0-9]', '') %}
+          {% if not entry or config_entry_attr(entry, 'domain') != 'unraid'
+                or not id.startswith('switch.') or not image
+                or 'homeassistant' in identity or 'haos' in identity or 'hassio' in identity
+                or state_attr(id, 'restored') or not (
+                  (is_state(id, 'on') and status == 'running') or
+                  (is_state(id, 'off') and status in ['stopped', 'exited', 'created'])) %}
+            {% set ns.valid = false %}
+          {% elif not is_state(id, requested) %}
+            {% set ns.change = ns.change + [id] %}
+          {% endif %}
+        {% endfor %}
+        {{ ns.change if ns.valid and selected and operation in ['start', 'stop'] else none }}
+  - choose:
+      - conditions: "{{ targets is none }}"
+        sequence: !input failure
+      - conditions: "{{ targets | count > 0 }}"
+        sequence:
+          - action: "{{ 'switch.turn_on' if operation == 'start' else 'switch.turn_off' }}"
+            target:
+              entity_id: "{{ targets }}"
+            continue_on_error: true
+          - wait_template: >-
+              {% set ns = namespace(ok=true) %}
+              {% for id in selected %}
+                {% set status = state_attr(id, 'status') | string | lower %}
+                {% if not is_state(id, requested) or state_attr(id, 'restored')
+                      or not state_attr(id, 'image') or
+                      (requested == 'on' and status != 'running') or
+                      (requested == 'off' and status not in ['stopped', 'exited', 'created']) %}
+                  {% set ns.ok = false %}
+                {% endif %}
+              {% endfor %}
+              {{ ns.ok }}
+            timeout:
+              seconds: !input timeout
+            continue_on_timeout: true
+          - if: "{{ wait.completed }}"
+            then: !input success
+            else: !input failure
